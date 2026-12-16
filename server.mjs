@@ -541,119 +541,153 @@ function startReload(session) {
   runtime.reloadUntil=now()+weapon.reload*1000;
 }
 function handleMessage(session, raw) {
-  if (raw.length>8192) return sendError(session,'message_too_large','Message trop volumineux.');
+  if (raw.length > 8192) return sendError(session, 'message_too_large', 'Message trop volumineux.');
   let message;
-  try { message=JSON.parse(raw.toString()); } catch { return sendError(session,'invalid_json','Message JSON invalide.'); }
-  if (!message || typeof message!=='object' || Array.isArray(message) || typeof message.type!=='string') return sendError(session,'invalid_message','Format de message invalide.');
+  try { message = JSON.parse(raw.toString()); } catch { return sendError(session, 'invalid_json', 'Message JSON invalide.'); }
+  if (!message || typeof message !== 'object' || Array.isArray(message) || typeof message.type !== 'string') {
+    return sendError(session, 'invalid_message', 'Format de message invalide.');
+  }
   if (!session.hello) {
-    if (message.type!=='hello') return sendError(session,'hello_required','La première commande doit être hello.');
-    session.hello=true; session.name=cleanName(message.name);
-    send(session.socket,{type:'welcome',playerId:session.id,serverTime:now()});
+    if (message.type !== 'hello') return sendError(session, 'hello_required', 'La première commande doit être hello.');
+    session.hello = true;
+    session.name = cleanName(message.name);
+    if (Array.isArray(message.loadout)) acceptLoadout(session, message.loadout);
+    send(session.socket, { type: 'welcome', playerId: session.id, serverTime: now() });
     return;
   }
   switch (message.type) {
-    case 'createRoom': createRoom(session,message.mode,message.mapIndex); break;
-    case 'joinRoom': joinRoom(session,message.code); break;
-    case 'leaveRoom': removePlayerFromRoom(session); break;
+    case 'createRoom': createRoom(session, message.mode, message.mapIndex); break;
+    case 'joinRoom': joinRoom(session, message.code); break;
+    case 'leaveRoom': removePlayerFromRoom(session, true); break;
     case 'setReady': {
-      const room=rooms.get(session.roomCode);
-      if (!room) return sendError(session,'not_in_room','Tu n’es pas dans un salon.');
-      if (room.phase!=='lobby') return sendError(session,'room_locked','La partie a déjà commencé.');
-      if (message.loadout!==undefined && !acceptLoadout(session,message.loadout)) return sendError(session,'invalid_loadout','Équipement invalide.');
-      session.ready=Boolean(message.ready); broadcastRoom(room); break;
+      const room = rooms.get(session.roomCode);
+      if (room && room.phase === 'lobby') {
+        session.ready = Boolean(message.ready);
+        broadcastRoom(room);
+      }
+      break;
     }
+    case 'switchTeam': {
+      const room = rooms.get(session.roomCode);
+      if (room && room.phase === 'lobby' && room.mode !== 'gun') {
+        const team = message.team === 0 || message.team === 1 ? message.team : (session.team === 0 ? 1 : 0);
+        session.team = team;
+        session.ready = false;
+        broadcastRoom(room);
+      }
+      break;
+    }
+    case 'roomOptions': handleRoomOptions(session, message); break;
     case 'setLoadout': {
-      const room=rooms.get(session.roomCode);
-      if (!room || room.phase!=='lobby') return sendError(session,'not_in_lobby','Équipement modifiable uniquement dans le salon.');
-      if (!acceptLoadout(session,message.loadout)) return sendError(session,'invalid_loadout','Équipement invalide.');
+      if (acceptLoadout(session, message.loadout)) {
+        const room = rooms.get(session.roomCode);
+        const matchPlayer = room?.match?.players.get(session.id);
+        if (matchPlayer && room.mode !== 'gun') {
+          matchPlayer.loadout = [...session.loadout];
+          matchPlayer.weapon = matchPlayer.loadout[matchPlayer.slot] ?? matchPlayer.loadout[0];
+          for (const idx of matchPlayer.loadout) {
+            if (!matchPlayer.ammo[idx]) matchPlayer.ammo[idx] = createWeaponRuntime(idx);
+          }
+        }
+      }
       break;
     }
-    case 'chooseTeam': {
-      const room=rooms.get(session.roomCode), team=message.team;
-      if (!room || room.phase!=='lobby') return sendError(session,'not_in_lobby','Équipe modifiable uniquement dans le salon.');
-      if (room.mode==='gun' || (team!==0 && team!==1)) return sendError(session,'invalid_team','Équipe invalide pour ce mode.');
-      if (session.team!==team && countTeam(room,team)>=room.maxPlayers/2) return sendError(session,'team_full','Cette équipe est complète.');
-      session.team=team; session.ready=false; broadcastRoom(room); break;
-    }
-    case 'setRoomOptions': handleRoomOptions(session,message); break;
     case 'startMatch': startRoomMatch(session); break;
-    case 'playerState': updatePlayerPosition(session,message); break;
-    case 'selectWeapon': {
-      const room=rooms.get(session.roomCode), player=room?.match?.players.get(session.id);
-      const slot=message.slot;
-      if (!room || room.phase!=='playing' || !player || MODES[room.mode].ffa || !Number.isInteger(slot) || slot<0 || slot>=player.loadout.length) break;
-      player.slot=slot; player.weapon=player.loadout[slot];
+    case 'pos':
+    case 'state':
+    case 'playerState':
+      updatePlayerPosition(session, message);
       break;
-    }
-    case 'fire': fireWeapon(session, Boolean(message.secondary), message.yaw, message.pitch); break;
-    case 'dash': requestDash(session, message); break;
-    case 'reload': startReload(session); break;
-    default: sendError(session,'unknown_command','Commande inconnue par le serveur de jeu.');
+    case 'shoot':
+    case 'fire':
+      fireWeapon(session, Boolean(message.secondary), message.yaw, message.pitch);
+      break;
+    case 'dash':
+      requestDash(session, message);
+      break;
+    case 'reload':
+      startReload(session);
+      break;
+    default:
+      break;
   }
 }
-const httpServer=createServer((request,response)=>{
-  if (request.method==='GET' && request.url==='/health') {
-    response.writeHead(200,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
-    response.end(JSON.stringify({ok:true,service:'tilt-match-server',connectedPlayers:sessions.size,activeRooms:rooms.size})); return;
+
+function isOriginAllowed(origin) {
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.size === 0) return true;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  try {
+    const { hostname } = new URL(origin);
+    return hostname === 'rosebud.ai' || hostname.endsWith('.rosebud.ai') || hostname.endsWith('.tryrosebud.com');
+  } catch {
+    return false;
   }
-  response.writeHead(404,{'content-type':'application/json; charset=utf-8'}); response.end(JSON.stringify({error:'not_found'}));
+}
+
+const server = createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('OK');
 });
-const webSocketServer=new WebSocketServer({noServer:true,maxPayload:8192,perMessageDeflate:false});
-httpServer.on('upgrade',(request,socket,head)=>{
-  let pathname='';
-  try { pathname=new URL(request.url||'/',`http://${request.headers.host||'localhost'}`).pathname; } catch { socket.destroy(); return; }
-  if (pathname!=='/ws') { socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
-  const origin=request.headers.origin;
-  const originAllowed=process.env.NODE_ENV==='production'?Boolean(origin&&ALLOWED_ORIGINS.has(origin)):(!origin||ALLOWED_ORIGINS.size===0||ALLOWED_ORIGINS.has(origin));
-  if (!originAllowed) { socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
-  webSocketServer.handleUpgrade(request,socket,head,webSocket=>webSocketServer.emit('connection',webSocket,request));
-});
-webSocketServer.on('connection',socket=>{
-  const session={id:randomUUID(),socket,name:'Joueur',team:null,ready:false,roomCode:null,hello:false,loadout:[0,1,2,3],isAlive:true,messageWindow:now(),messageCount:0};
-  sessions.set(session.id,session); sessionsBySocket.set(socket,session);
-  const helloTimeout=setTimeout(()=>{if(!session.hello)socket.close(1008,'hello required');},8000);
-  socket.on('pong',()=>{session.isAlive=true;});
-  socket.on('message',raw=>{
-    const time=now();
-    if(time-session.messageWindow>=1000){session.messageWindow=time;session.messageCount=0;}
-    if(++session.messageCount>40){socket.close(1008,'rate limit');return;}
-    handleMessage(session,raw);
-    if(session.hello)clearTimeout(helloTimeout);
+
+const wss = new WebSocketServer({ noServer: true });
+
+wss.on('connection', (socket) => {
+  const session = {
+    id: randomUUID(),
+    socket,
+    hello: false,
+    name: 'Joueur',
+    team: null,
+    ready: false,
+    roomCode: null,
+    loadout: [0, 1, 2, 3],
+  };
+  sessions.set(session.id, session);
+  sessionsBySocket.set(socket, session);
+
+  socket.on('message', (raw) => handleMessage(session, raw));
+  socket.on('close', () => {
+    removePlayerFromRoom(session, false);
+    sessions.delete(session.id);
   });
-  socket.on('close',()=>{clearTimeout(helloTimeout);removePlayerFromRoom(session,false);sessions.delete(session.id);});
-  socket.on('error',()=>{});
 });
-const matchTicker=setInterval(()=>{
-  const time=now();
-  for(const room of rooms.values()){
-    if(room.phase!=='playing'||!room.match)continue;
-    for(const player of room.match.players.values()){
-      if(!player.alive && player.respawnAt>0 && player.respawnAt<=time) respawnMatchPlayer(room,player);
-      const runtime=player.ammo[player.weapon];
-      if(runtime?.reloadUntil && runtime.reloadUntil<=time){
-        const weapon=WEAPONS[player.weapon], amount=Math.min(weapon.magazine-runtime.magazine,runtime.reserve);
-        runtime.magazine+=amount; runtime.reserve-=amount; runtime.reloadUntil=0;
+
+server.on('upgrade', (req, socket, head) => {
+  const origin = req.headers.origin;
+  if (!isOriginAllowed(origin)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const pathname = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`).pathname;
+  if (pathname !== '/ws' && pathname !== '/') {
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit('connection', ws, req);
+  });
+});
+
+setInterval(() => {
+  const t = now();
+  for (const room of rooms.values()) {
+    if (!room.match) continue;
+    for (const player of room.match.players.values()) {
+      if (!player.alive && player.respawnAt > 0 && t >= player.respawnAt) {
+        respawnMatchPlayer(room, player);
       }
     }
-    if(!room.match)continue;
-    if(room.match.endsAt<=time) endRoomMatch(room,'time');
-    else broadcastMatchState(room);
+    if (t >= room.match.endsAt) {
+      endRoomMatch(room, 'time_up');
+    } else {
+      broadcastMatchState(room);
+    }
   }
-},50);
-const heartbeat=setInterval(()=>{
-  for(const socket of webSocketServer.clients){
-    if(socket.readyState!==WebSocket.OPEN)continue;
-    const session=sessionsBySocket.get(socket);
-    if(session&&!session.isAlive){socket.terminate();continue;}
-    if(session)session.isAlive=false;
-    socket.ping();
-  }
-},25000);
-httpServer.listen(PORT,'0.0.0.0',()=>console.log(`TiLt match server listening on :${PORT}`));
-function shutdown(){
-  clearInterval(heartbeat); clearInterval(matchTicker);
-  for(const socket of webSocketServer.clients)socket.close(1001,'server shutdown');
-  httpServer.close(()=>process.exit(0));
-  setTimeout(()=>process.exit(1),5000).unref();
-}
-process.on('SIGINT',shutdown); process.on('SIGTERM',shutdown);
+}, 100);
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`TiLt match server listening on :${PORT}`);
+});
